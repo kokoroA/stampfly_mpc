@@ -125,6 +125,7 @@ volatile uint32_t S_time = 0, E_time = 0, D_time = 0, Dt_time = 0;
 uint8_t AngleControlCounter   = 0;
 uint16_t RateControlCounter   = 0;
 uint16_t OffsetCounter        = 0;
+uint16_t AngleOffsetCounter   = 0;
 uint16_t Auto_takeoff_counter = 0;
 
 // Motor Duty
@@ -212,6 +213,43 @@ volatile float Alt_ref = Alt_ref0;
 uint8_t ahrs_reset_flag      = 0;
 uint8_t last_ahrs_reset_flag = 0;
 
+//mpc
+const int nx = 5;
+const int nu = 3;
+const int N = 20;
+Eigen::MatrixXf A(nx, nx);
+Eigen::MatrixXf B(nx, nu);
+Eigen::MatrixXf Q(nx, nx);
+Eigen::MatrixXf R(nu, nu);
+
+Eigen::MatrixXf Q_blk, R_blk, A_aug, B_aug, H, F_mpc, BtQ;
+Eigen::VectorXf x_ref_stack, rhs_full, U_full;
+Eigen::LLT<Eigen::MatrixXf> llt_H;
+// // 大型行列は全てヒープ（unique_ptr）
+// std::unique_ptr<Eigen::MatrixXf> Q_blk;
+// std::unique_ptr<Eigen::MatrixXf> R_blk;
+// std::unique_ptr<Eigen::MatrixXf> A_aug;
+// std::unique_ptr<Eigen::MatrixXf> B_aug;
+// std::unique_ptr<Eigen::MatrixXf> H;
+// std::unique_ptr<Eigen::MatrixXf> F_mpc;
+
+// // // ループ用ワーク（ヒープ確保して使い回し）
+// std::unique_ptr<Eigen::VectorXf> x_ref_stack;
+// std::unique_ptr<Eigen::VectorXf> rhs_full;
+// std::unique_ptr<Eigen::VectorXf> U_full;
+
+// // // B_aug^T * Q_blk を前計算しておくとループが軽くなる
+// std::unique_ptr<Eigen::MatrixXf> BtQ;
+
+// H の前因子化（初期化時に一回だけ）
+// Eigen::LLT<Eigen::MatrixXf> llt_H;
+
+// 小さめのベクトルはそのまま
+Eigen::VectorXf x0(nx);
+Eigen::VectorXf x_ref(nx);
+Eigen::VectorXf u0(nu);
+
+
 // Function declaration
 void init_pwm();
 void control_init();
@@ -231,7 +269,7 @@ uint8_t auto_landing(void);
 float get_trim_duty(float voltage);
 void flip(void);
 float get_rate_ref(float x);
-
+void mpc_init(int N,int nx,int nu);
 // 割り込み関数
 // Intrupt function
 hw_timer_t* timer = NULL;
@@ -274,8 +312,10 @@ void init_copter(void) {
     timer = timerBegin(0, 80, true);
     timerAttachInterrupt(timer, &onTimer, true);
     timerAlarmWrite(timer, 2500, true);
+    // timerAlarmWrite(timer, 10000, true);
     timerAlarmEnable(timer);
 
+    mpc_init(N,nx,nu);
     // init button G0
     init_button();
 
@@ -284,6 +324,96 @@ void init_copter(void) {
     USBSerial.printf("Finish StampFly init!\r\n");
     USBSerial.printf("Enjoy Flight!\r\n");
     start_tone();
+}
+
+void mpc_init(int N,int nx,int nu){
+    // A << 0, 0, 0, 1, 0,
+    //     0, 0, 0, 0, 1,
+    //     0, 0, 0, 0, 0,
+    //     0, 0, 0, 0, 0,
+    //     0, 0, 0, 0, 0;
+    // A << 0, 0, 1, 0, 0,
+    //     0, 0, 0, 1, 0,
+    //     0, 0, 0, 0, 0,
+    //     0, 0, 0, 0, 0,
+    //     0, 0, 0, 0, 0;
+    A << 1, 0, 0.0025, 0, 0,
+        0, 1, 0, 0.0025, 0,
+        0, 0, 1, 0, 0,
+        0, 0, 0, 1, 0,
+        0, 0, 0, 0, 1;
+
+    B << 0, 0, 0,
+        0, 0, 0,
+        276.9f*0.0025, 0, 0,
+        0, 276.9f*0.0025, 0,
+        0, 0, 304.6f*0.0025;
+
+    // === 2. 重み行列QとRの定義 ===
+    Q = Eigen::MatrixXf::Identity(nx, nx) * 1.0f;
+    Q(0,0)=20.0f; Q(1,1)=20.0f; Q(2,2)=0.1f; Q(3,3)=0.1f; Q(4,4)=20.0f;
+
+    R = Eigen::MatrixXf::Identity(nu, nu);
+    R(0,0)=1.0f; R(1,1)=1.0f; R(2,2)=1.0f;
+
+    const float q_c = 0.1f;             // 小さめから
+    Q(0,2)=Q(2,0)=q_c;  // roll ↔ p_rate
+    Q(1,3)=Q(3,1)=q_c;  // pitch↔ q_rate
+
+    const int nxN = nx * N, nuN = nu * N;
+
+    Q_blk.setZero(nxN, nxN);
+    R_blk.setZero(nuN, nuN);
+    for (int i = 0; i < N; ++i) {
+    Q_blk.block(i*nx, i*nx, nx, nx) = Q;
+    R_blk.block(i*nu, i*nu, nu, nu) = R;
+    }
+
+    //終端重みQfの追加
+    Eigen::MatrixXf Qf = Q;
+    Qf(0,0) *= 30.f;
+    Qf(1,1) *= 30.f;
+    // yaw 側は用途次第
+    Q_blk.setZero(nxN, nxN);
+    for (int i = 0; i < N; ++i) {
+    Q_blk.block(i*nx, i*nx, nx, nx) = (i==N-1) ? Qf : Q;
+    }
+
+    // === 4. A_aug と B_aug の構築（グローバル MatrixXf をそのまま使用） ===
+    A_aug.setZero(nxN, nx);
+    B_aug.setZero(nxN, nuN);
+    // A^(i+1) を逐次で作る（Apow = A^1 から開始）
+    Eigen::MatrixXf Apow = A;  // A^{1}
+    for (int i = 0; i < N; ++i) {
+        if (i == 0) {
+            Apow = A;                  // A^{1}
+        } else {
+            // Apow ← A^{i} * A = A^{i+1}
+            Apow.noalias() = Apow * A;
+            // Apow = Apow * A;
+        }
+        A_aug.block(i * nx, 0, nx, nx) = Apow;
+
+        // 行 i の B ブロック列を埋める：j = i..0 の順で A_pow を右から A 掛け
+        Eigen::MatrixXf A_pow = Eigen::MatrixXf::Identity(nx, nx);  // A^{0}
+        for (int j = i; j >= 0; --j) {
+            // 列 j ブロックに A^{i-j} B
+            B_aug.block(i * nx, j * nu, nx, nu) = A_pow * B;
+            // 次の j-1 用に A_pow ← A^{i-j} * A = A^{i-(j-1)}
+            A_pow.noalias() = A_pow * A;
+            // A_pow = A_pow * A;
+        }
+    }
+
+    H     = B_aug.transpose() * Q_blk * B_aug + R_blk;
+    F_mpc = B_aug.transpose() * Q_blk * A_aug;
+    BtQ   = B_aug.transpose() * Q_blk;
+
+    x_ref_stack.setZero(nxN);
+    rhs_full.resize(nuN);
+    U_full.resize(nuN);
+
+    llt_H.compute(H);  // 初期化時に1回だけ因子化
 }
 
 // Main loop
@@ -329,10 +459,27 @@ void loop_400Hz(void) {
             return;
         }
         // Mode change
-        Mode   = PARKING_MODE;
+        // Mode   = PARKING_MODE;
+        // Mode   = FLIGHT_MODE;
+        Mode    = ANGLE_AVERAGE_MODE;
         S_time = micros();
         return;
-    } else if (Mode == FLIGHT_MODE) {
+    } else if(Mode == ANGLE_AVERAGE_MODE){
+        motor_stop();
+        // Gyro offset Estimate
+        if (AngleOffsetCounter < AVERAGENUM) {
+            sensor_calc_ang_offset_avarage();
+            AngleOffsetCounter++;
+            return;
+        }
+        printf("Roll_angle_offset=%9.6f Pitch_angle_offset=%9.6f\n\r", Roll_angle_offset, Pitch_angle_offset);
+        // Mode change
+        Mode   = PARKING_MODE;
+        // Mode   = FLIGHT_MODE;
+        S_time = micros();
+        return;
+    }
+    else if (Mode == FLIGHT_MODE) {
         Control_period = Interval_time;
 
         // Judge Mode change
@@ -346,13 +493,15 @@ void loop_400Hz(void) {
         get_command();
 
         // Angle Control
-        angle_control();
+        // angle_control();
 
         // Rate Control
         rate_control();
-    } else if (Mode == FLIP_MODE) {
-        flip();
-    } else if (Mode == PARKING_MODE) {
+    } 
+    // else if (Mode == FLIP_MODE) {
+    //     flip();
+    // } 
+    else if (Mode == PARKING_MODE) {
         // Judge Mode change
         if (judge_mode_change() == 1) {
             for (int i = 0; i < 20; i++) {
@@ -395,7 +544,7 @@ void loop_400Hz(void) {
         if (judge_mode_change() == 1) Mode = PARKING_MODE;
 
         // Angle Control
-        angle_control();
+        // angle_control();
 
         // Rate Control
         rate_control();
@@ -569,17 +718,17 @@ uint8_t judge_mode_change(void) {
 
 void control_init(void) {
     // Rate control
-    p_pid.set_parameter(Roll_rate_kp, Roll_rate_ti, Roll_rate_td, Roll_rate_eta,
-                        Control_period);  // Roll rate control gain
-    q_pid.set_parameter(Pitch_rate_kp, Pitch_rate_ti, Pitch_rate_td, Pitch_rate_eta,
-                        Control_period);  // Pitch rate control gain
-    r_pid.set_parameter(Yaw_rate_kp, Yaw_rate_ti, Yaw_rate_td, Yaw_rate_eta, Control_period);  // Yaw rate control gain
+    // p_pid.set_parameter(Roll_rate_kp, Roll_rate_ti, Roll_rate_td, Roll_rate_eta,
+    //                     Control_period);  // Roll rate control gain
+    // q_pid.set_parameter(Pitch_rate_kp, Pitch_rate_ti, Pitch_rate_td, Pitch_rate_eta,
+    //                     Control_period);  // Pitch rate control gain
+    // r_pid.set_parameter(Yaw_rate_kp, Yaw_rate_ti, Yaw_rate_td, Yaw_rate_eta, Control_period);  // Yaw rate control gain
 
-    // Angle control
-    phi_pid.set_parameter(Rall_angle_kp, Rall_angle_ti, Rall_angle_td, Rall_angle_eta,
-                          Control_period);  // Roll angle control gain
-    theta_pid.set_parameter(Pitch_angle_kp, Pitch_angle_ti, Pitch_angle_td, Pitch_angle_eta,
-                            Control_period);  // Pitch angle control gain
+    // // Angle control
+    // phi_pid.set_parameter(Rall_angle_kp, Rall_angle_ti, Rall_angle_td, Rall_angle_eta,
+    //                       Control_period);  // Roll angle control gain
+    // theta_pid.set_parameter(Pitch_angle_kp, Pitch_angle_ti, Pitch_angle_td, Pitch_angle_eta,
+    //                         Control_period);  // Pitch angle control gain
 
     // Altitude control
     alt_pid.set_parameter(alt_kp, alt_ti, alt_td, alt_eta, alt_period);
@@ -841,6 +990,44 @@ void rate_control(void) {
     float p_ref, q_ref, r_ref;
     float p_err, q_err, r_err, z_dot_err;
 
+    float phi_err, theta_err, alt_err;
+    static uint8_t cnt   = 0;
+    static float timeval = 0.0f;
+    // flip
+    uint16_t flip_delay = 150;
+    uint16_t flip_step;
+    float domega;
+
+     // PID Control
+     if (Thrust_command / BATTERY_VOLTAGE < Motor_on_duty_threshold) {
+        // Initialize
+        reset_angle_control();
+    } else {
+        // Altitude Control PID
+        alt_err = Alt_ref - Altitude2;
+        if (Alt_flag >= 1) Z_dot_ref = alt_pid.update(alt_err, Interval_time);
+
+        if (Control_mode == ANGLECONTROL) {
+            // Angle Control
+            // Led_color = RED;
+            // Get Roll and Pitch angle ref
+            Roll_angle_reference  = 0.5f * PI * (Roll_angle_command - Aileron_center);
+            Pitch_angle_reference = 0.5f * PI * (Pitch_angle_command - Elevator_center);
+            if (Roll_angle_reference > (30.0f * PI / 180.0f)) Roll_angle_reference = 30.0f * PI / 180.0f;
+            if (Roll_angle_reference < -(30.0f * PI / 180.0f)) Roll_angle_reference = -30.0f * PI / 180.0f;
+            if (Pitch_angle_reference > (30.0f * PI / 180.0f)) Pitch_angle_reference = 30.0f * PI / 180.0f;
+            if (Pitch_angle_reference < -(30.0f * PI / 180.0f)) Pitch_angle_reference = -30.0f * PI / 180.0f;
+
+            // Error
+            phi_err   = Roll_angle_reference - (Roll_angle - Roll_angle_offset);
+            theta_err = Pitch_angle_reference - (Pitch_angle - Pitch_angle_offset);
+
+            // // Angle Control PID
+            // Roll_rate_reference  = phi_pid.update(phi_err, Interval_time);
+            // Pitch_rate_reference = theta_pid.update(theta_err, Interval_time);
+        }
+    }
+
     // Rate Control
     if ((Thrust_command / BATTERY_VOLTAGE < Motor_on_duty_threshold) && (Flip_flag == 0)) {
         reset_rate_control();
@@ -851,19 +1038,66 @@ void rate_control(void) {
         r_rate = Yaw_rate;
 
         // Get reference
-        p_ref = Roll_rate_reference;
-        q_ref = Pitch_rate_reference;
+        // p_ref = Roll_rate_reference;
+        // q_ref = Pitch_rate_reference;
         r_ref = Yaw_rate_reference;
+        
+        float roll_ref = Roll_angle_reference;
+        float pitch_ref = Pitch_angle_reference;
+        float roll_ang = (Roll_angle - Roll_angle_offset);
+        float pitch_ang = (Pitch_angle - Pitch_angle_offset);
+
+        // 1) 現状態と参照を詰める（nx = 5）
+        x0    << roll_ang,  pitch_ang,  p_rate, q_rate, r_rate;
+        x_ref << roll_ref,  pitch_ref,  0.0f,   0.0f,   r_ref;  // ← 末尾の 'å' は削除
+
+        // 2) 参照スタック x_ref_stack を更新（N 個ぶん同じ参照を積む）
+        x_ref_stack.setZero();                          // 事前に nx*N で確保済み
+        for (int i = 0; i < N; ++i) {
+            x_ref_stack.segment(i * nx, nx) = x_ref;    // [i*nx : (i+1)*nx) に詰める
+        }
+
+        // 3) 右辺ベクトル rhs_full = (BᵀQ_blk) x_ref_stack - F_mpc x0
+        //    ※ BtQ, F_mpc, rhs_full は init で確保済み（動的サイズ）を使い回し
+        rhs_full.noalias()  = BtQ   * x_ref_stack;      // BtQ は (nuN x nxN)
+        rhs_full.noalias() -= F_mpc * x0;               // F_mpc は (nuN x nx)
+
+        // 4) H * U_full = rhs_full を解く（H は init 時に LLT 因子化済み）
+        U_full.noalias() = llt_H.solve(rhs_full);       // U_full は (nuN)
+
+        // 5) 最初の制御入力（k=0 の u）だけ取り出す
+        u0 = U_full.head(nu);                           // u0 は (nu)
+        
+        //Rate Control PID
+        // Roll_rate_command  = u0(0)/3.7f; //Duty変換
+        // Pitch_rate_command = u0(1)/3.7f; //Duty変換
+        // Yaw_rate_command   = u0(2)/3.7f; //Duty変換
+        Roll_rate_command  = u0(0); //Duty変換
+        Pitch_rate_command = u0(1); //Duty変換
+        Yaw_rate_command   = u0(2); //Duty変換
+
+        // Roll_rate_command  = u0(0)*200.0f; 
+        // Pitch_rate_command = u0(1)*200.0f; 
+        // Yaw_rate_command   = u0(2)*100.0f; 
+
+        // Roll_rate_command  = u0(0); //1000
+        // Pitch_rate_command = u0(1); //10000
+        // Yaw_rate_command   = u0(2); //100
+        // USBSerial.printf("Roll_rate_command=%9.6f Pitch_rate_command=%9.6f Yaw_rate_command=%9.6f\r\n",
+        //                  Roll_rate_command, Pitch_rate_command, Yaw_rate_command);
+
+        USBSerial.printf("%9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f , %9.6f\r\n",
+        Roll_rate_command, Pitch_rate_command, Yaw_rate_command, x0(0), x0(1), x0(2), x0(3), x0(4), x_ref(0), x_ref(1), x_ref(2), x_ref(3), x_ref(4));
 
         // Error
-        p_err = p_ref - p_rate;
-        q_err = q_ref - q_rate;
-        r_err = r_ref - r_rate;
+        // p_err = p_ref - p_rate;
+        // q_err = q_ref - q_rate;
+        // r_err = r_ref - r_rate;
 
-        // Rate Control PID
-        Roll_rate_command  = p_pid.update(p_err, Interval_time);
-        Pitch_rate_command = q_pid.update(q_err, Interval_time);
-        Yaw_rate_command   = r_pid.update(r_err, Interval_time);
+        // // Rate Control PID
+        // Roll_rate_command  = p_pid.update(p_err, Interval_time);
+        // Pitch_rate_command = q_pid.update(q_err, Interval_time);
+        // Yaw_rate_command   = r_pid.update(r_err, Interval_time);
 
         // Altutude Control
         if (Alt_flag == 1 && Flip_flag == 0) {
@@ -895,6 +1129,8 @@ void rate_control(void) {
             (Thrust_command + (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
             Interval_time);
 
+        // USBSerial.printf("FR=%9.6f FL=%9.6f RR=%9.6f RL=%9.6f\r\n",
+        //               FrontRight_motor_duty, FrontLeft_motor_duty, RearRight_motor_duty, RearLeft_motor_duty);
         const float minimum_duty = 0.0f;
         const float maximum_duty = 0.95f;
 
@@ -928,6 +1164,28 @@ void rate_control(void) {
     }
 }
 
+// VectorXf mpc_control(const VectorXf& x0, const VectorXf& x_ref,const MatrixXf H,
+//     const MatrixXf F_mpc,
+//     const MatrixXf *B_aug,
+//     const MatrixXf *Q_blk)
+VectorXf mpc_control( VectorXf& x0,  VectorXf& x_ref, MatrixXf& H,
+     MatrixXf& F_mpc,
+     MatrixXf *B_aug,
+     MatrixXf *Q_blk)
+    {
+    // === 6. x_refを展開した目標スタックベクトル ===
+    VectorXf x_ref_stack = VectorXf::Zero(N * nx);
+    for (int i = 0; i < N; ++i) {
+    x_ref_stack.segment(i * nx, nx) = x_ref;
+    }
+
+    // === 7. 最適入力Uを計算 ===
+    // VectorXf U = -H.inverse() * (F_mpc * x0 - B_aug.transpose() * Q_blk * x_ref_stack);
+    VectorXf U = -H.ldlt().solve(F_mpc * x0 - (*B_aug).transpose() * (*Q_blk) * x_ref_stack);
+    // === 8. 最初の制御入力のみ出力 ===
+    return U.head(nu);
+}
+
 void reset_rate_control(void) {
     motor_stop();
     FrontRight_motor_duty = 0.0;
@@ -938,9 +1196,9 @@ void reset_rate_control(void) {
     Duty_fl.reset();
     Duty_rr.reset();
     Duty_rl.reset();
-    p_pid.reset();
-    q_pid.reset();
-    r_pid.reset();
+    // p_pid.reset();
+    // q_pid.reset();
+    // r_pid.reset();
     alt_pid.reset();
     z_dot_pid.reset();
     Roll_rate_reference  = 0.0f;
@@ -950,10 +1208,10 @@ void reset_rate_control(void) {
     // angle control value reset
     Roll_rate_reference  = 0.0f;
     Pitch_rate_reference = 0.0f;
-    phi_pid.reset();
-    theta_pid.reset();
-    phi_pid.set_error(Roll_angle_reference);
-    theta_pid.set_error(Pitch_angle_reference);
+    // phi_pid.reset();
+    // theta_pid.reset();
+    // phi_pid.set_error(Roll_angle_reference);
+    // theta_pid.set_error(Pitch_angle_reference);
     Flip_flag          = 0;
     Flip_counter       = 0;
     Roll_angle_offset  = 0;
@@ -963,11 +1221,11 @@ void reset_rate_control(void) {
 void reset_angle_control(void) {
     Roll_rate_reference  = 0.0f;
     Pitch_rate_reference = 0.0f;
-    phi_pid.reset();
-    theta_pid.reset();
+    // phi_pid.reset();
+    // theta_pid.reset();
     // Alt_ref_filter.reset();
-    phi_pid.set_error(Roll_angle_reference);
-    theta_pid.set_error(Pitch_angle_reference);
+    // phi_pid.set_error(Roll_angle_reference);
+    // theta_pid.set_error(Pitch_angle_reference);
     Flip_flag    = 0;
     Flip_counter = 0;
     /////////////////////////////////////
@@ -1013,9 +1271,9 @@ void angle_control(void) {
             phi_err   = Roll_angle_reference - (Roll_angle - Roll_angle_offset);
             theta_err = Pitch_angle_reference - (Pitch_angle - Pitch_angle_offset);
 
-            // Angle Control PID
-            Roll_rate_reference  = phi_pid.update(phi_err, Interval_time);
-            Pitch_rate_reference = theta_pid.update(theta_err, Interval_time);
+            // // Angle Control PID
+            // Roll_rate_reference  = phi_pid.update(phi_err, Interval_time);
+            // Pitch_rate_reference = theta_pid.update(theta_err, Interval_time);
         }
     }
 }

@@ -31,6 +31,14 @@
 #include <math.h>
 #include <FastLED.h>
 #include <vl53lx_platform.h>
+#include <memory>
+
+#define EIGEN_STACK_ALLOCATION_LIMIT 0
+#define EIGEN_DONT_ALIGN_STATICALLY
+#define EIGEN_DONT_VECTORIZE
+#include <ArduinoEigenDense.h>
+
+using namespace Eigen;
 
 #define BATTERY_VOLTAGE (3.7)
 #define PIN_BUTTON      0
@@ -43,6 +51,7 @@
 #define LOG_MODE          4
 #define AUTO_LANDING_MODE 5
 #define FLIP_MODE         6
+#define ANGLE_AVERAGE_MODE 7
 
 #define POWER_LIMIT         3.34
 #define UNDER_VOLTAGE_COUNT 100
@@ -154,4 +163,40 @@ extern uint8_t Throttle_control_mode;
 
 extern uint8_t ahrs_reset_flag;
 extern uint8_t last_ahrs_reset_flag;
+
+// 定数の定義（constexprはArduino環境で未対応なことがあるのでconstで）
+extern const int nx;
+extern const int nu;
+extern const int N;
+
+// === 関数プロトタイプ ===
+// MPC制御器：現在の状態x0と目標状態x_refを与えて最適な制御入力u0を返す
+// VectorXf mpc_control(const VectorXf& x0, const VectorXf& x_ref,const MatrixXf H,
+//     const MatrixXf F,
+//     const MatrixXf *B_aug,
+//     const MatrixXf *Q_blk);
+
+VectorXf mpc_control(VectorXf& x0, VectorXf& x_ref,
+    MatrixXf& H,
+    MatrixXf& F,
+    MatrixXf* B_aug,
+    MatrixXf* Q_blk);
+
+
+// // === グローバル変数宣言のみ（初期化は .ino or .cpp ファイル内で） ===
+// extern VectorXf x0;
+// extern VectorXf x_ref;
+// extern VectorXf u0;
+// extern MatrixXf A;
+// extern MatrixXf B;
+// extern MatrixXf Q;
+// extern MatrixXf R;
+// extern MatrixXf Q_blk;
+// extern MatrixXf R_blk;
+// extern MatrixXf A_aug;
+// extern MatrixXf B_aug;
+// extern MatrixXf H;
+// extern MatrixXf F_mpc;
+extern Eigen::MatrixXf Q_blk, R_blk, A_aug, B_aug, H, F_mpc, BtQ;
+extern Eigen::VectorXf x_ref_stack, rhs_full, U_full;
 #endif

@@ -66,6 +66,7 @@ volatile float Az_bias         = 0.0;
 int16_t deltaX, deltaY;
 
 volatile uint16_t Offset_counter = 0;
+volatile uint16_t AngleOffset_Counter = 0;
 
 volatile float Voltage;
 float Acc_norm = 0.0f;
@@ -105,6 +106,7 @@ void sensor_reset_offset(void) {
     Yaw_rate_offset   = 0.0f;
     Accel_z_offset    = 0.0f;
     Offset_counter    = 0;
+    AngleOffset_Counter = 0;
 }
 
 void sensor_calc_offset_avarage(void) {
@@ -114,6 +116,12 @@ void sensor_calc_offset_avarage(void) {
     Accel_z_offset    = (Offset_counter * Accel_z_offset + Accel_z_raw) / (Offset_counter + 1);
 
     Offset_counter++;
+}
+void sensor_calc_ang_offset_avarage(void){
+    Roll_angle_offset  = (AngleOffset_Counter * Roll_angle_offset + Roll_angle) / (AngleOffset_Counter + 1);
+    Pitch_angle_offset = (AngleOffset_Counter * Pitch_angle_offset + Pitch_angle) / (AngleOffset_Counter + 1);
+
+    AngleOffset_Counter++;
 }
 
 void test_voltage(void) {
@@ -225,6 +233,18 @@ float sensor_read(void) {
     Pitch_rate_raw = gyro_x;
     Yaw_rate_raw   = -gyro_z;
 
+    if(Mode == ANGLE_AVERAGE_MODE){
+        Roll_rate  = raw_gx_filter.update(Roll_rate_raw - Roll_rate_offset, Interval_time);
+        Pitch_rate = raw_gy_filter.update(Pitch_rate_raw - Pitch_rate_offset, Interval_time);
+        Yaw_rate   = raw_gz_filter.update(Yaw_rate_raw - Yaw_rate_offset, Interval_time);
+
+        Drone_ahrs.updateIMU((Pitch_rate) * (float)RAD_TO_DEG, (Roll_rate) * (float)RAD_TO_DEG,
+                             -(Yaw_rate) * (float)RAD_TO_DEG, Accel_y, Accel_x, -Accel_z);
+        Roll_angle  = Drone_ahrs.getPitch() * (float)DEG_TO_RAD;
+        Pitch_angle = Drone_ahrs.getRoll() * (float)DEG_TO_RAD;
+        Yaw_angle   = -Drone_ahrs.getYaw() * (float)DEG_TO_RAD;
+    }
+
     if ((Mode == PARKING_MODE) && (Mode != preMode))  // モードが遷移した時Static変数を初期化する。外れ値除去のバグ対策
     {
         first_flag   = 0;
@@ -247,6 +267,7 @@ float sensor_read(void) {
 
         acc_filter.reset();
     }
+    
 
     if (Mode > AVERAGE_MODE) {
         Accel_x   = raw_ax_filter.update(Accel_x_raw, Interval_time);
